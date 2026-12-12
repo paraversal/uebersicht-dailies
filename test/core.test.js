@@ -123,7 +123,7 @@ test('streak counts consecutive DONE days; skipped bridges, open today does not 
 
 test('dailies-log.sh appends valid events and rejects bad input; read.sh round-trips', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dailies-test-'))
-  const env = { ...process.env, DAILIES_DATA_DIR: dir }
+  const env = { ...process.env, DAILIES_DATA_DIR: dir, XDG_CONFIG_HOME: dir, DAILIES_CONFIG: '' }
   const log = (...args) => execFileSync('bash', [path.join(bin, 'dailies-log.sh'), ...args], { env, stdio: 'pipe' })
 
   log('go-to-sleep', '2026-10-25', '1', '1000')
@@ -205,4 +205,47 @@ test('highlight_today defaults on and validates as a boolean', () => {
   const bad = core.normalizeConfig({ habits: ['a'], highlight_today: 'yes' })
   assert.equal(bad.errors.length, 1)
   assert.equal(bad.config.highlight_today, true)
+})
+
+test('cornerOffsets scales the side margin by the screen aspect ratio', () => {
+  assert.deepEqual(core.cornerOffsets('bottom_left', 20, 1512, 945), { bottom: 20, left: 32 })
+  assert.deepEqual(core.cornerOffsets('top_right', 10, 1920, 1080), { top: 10, right: 18 })
+  assert.deepEqual(core.cornerOffsets('bottom_right', 0, 1512, 945), { bottom: 0, right: 0 })
+  assert.deepEqual(core.cornerOffsets('top_left', 20, 0, 0), { top: 20, left: 20 }) // size unknown
+})
+
+test('dailies-read.sh finds the config in DAILIES_CONFIG, then ~/.config/dailies, then the widget folder', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dailies-test-'))
+  const xdg = path.join(dir, 'xdg')
+  fs.mkdirSync(path.join(xdg, 'dailies'), { recursive: true })
+  const read = (extra) => core.parseReadOutput(
+    execFileSync('bash', [path.join(bin, 'dailies-read.sh')], {
+      env: { ...process.env, DAILIES_DATA_DIR: dir, XDG_CONFIG_HOME: xdg, DAILIES_CONFIG: '', ...extra },
+    }).toString(),
+  ).config
+  const fallback = read({}).n_col // widget folder config.json or config.example.json
+  fs.writeFileSync(path.join(xdg, 'dailies', 'config.json'), '{"habits": [], "n_col": 9}')
+  assert.equal(read({}).n_col, 9)
+  const own = path.join(dir, 'mine.json')
+  fs.writeFileSync(own, '{"habits": [], "n_col": 5}')
+  assert.equal(read({ DAILIES_CONFIG: own }).n_col, 5)
+  assert.equal(read({ DAILIES_CONFIG: path.join(dir, 'missing.json') }).n_col, 9)
+  fs.rmSync(path.join(xdg, 'dailies', 'config.json'))
+  assert.equal(read({}).n_col, fallback)
+  fs.rmSync(dir, { recursive: true })
+})
+
+test('quiet_days requires an explicit opt-in and falls back to the full grid', () => {
+  const habits = ['Read']
+  assert.equal(core.normalizeConfig({ habits }).config.quiet_days, 0)
+  for (const quiet_days of [0, 'pill', 1, 4, 60]) {
+    const { config, errors } = core.normalizeConfig({ habits, quiet_days })
+    assert.deepEqual(errors, [])
+    assert.equal(config.quiet_days, quiet_days)
+  }
+  for (const quiet_days of [true, -1, 1.5, 61, '4']) {
+    const { config, errors } = core.normalizeConfig({ habits, quiet_days })
+    assert.equal(config.quiet_days, 0)
+    assert.ok(errors.some((error) => error.includes('quiet_days')))
+  }
 })

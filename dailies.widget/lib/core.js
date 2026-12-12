@@ -20,6 +20,7 @@ const DEFAULTS = {
   show_event_count: true,
   calendar_refresh_minutes: 30,
   highlight_today: true,
+  quiet_days: 0,
 }
 
 function slugify(name) {
@@ -76,6 +77,10 @@ function normalizeConfig(raw) {
   if ('highlight_today' in src) {
     if (typeof src.highlight_today === 'boolean') config.highlight_today = src.highlight_today
     else errors.push('highlight_today must be true or false')
+  }
+  if ('quiet_days' in src) {
+    if (src.quiet_days === 'pill' || (Number.isInteger(src.quiet_days) && src.quiet_days >= 0 && src.quiet_days <= 60)) config.quiet_days = src.quiet_days
+    else errors.push('quiet_days must be "pill" or an integer from 0 to 60')
   }
   if ('calendar_refresh_minutes' in src) {
     const m = src.calendar_refresh_minutes
@@ -331,6 +336,16 @@ function parseReadOutput(output) {
   return { config, errors, values: replayLog(logText), completions: replayCompletions(logText) }
 }
 
+// Offsets from the screen corner. `margin` is the distance from the top or bottom edge;
+// the distance from the side is scaled by the screen's aspect ratio, so both are the same
+// fraction of their axis (20 px on a 16:10 screen: 20 from the bottom, 32 from the side).
+// Equal pixel margins look too tight at the sides of a wide screen.
+function cornerOffsets(location, margin, width, height) {
+  const [v, h] = location.split('_')
+  const aspect = width > 0 && height > 0 ? width / height : 1
+  return { [v]: margin, [h]: Math.round(margin * aspect) }
+}
+
 function nextValue(v) {
   return v === EMPTY ? DONE : v === DONE ? SKIPPED : EMPTY
 }
@@ -394,6 +409,7 @@ module.exports = {
   effectiveDone,
   prunePendingDone,
   parseReadOutput,
+  cornerOffsets,
   nextValue,
   cellKey,
   effectiveValue,

@@ -2,6 +2,7 @@ import { React, run } from 'uebersicht'
 import core from './lib/core.js'
 import ics from './lib/ics.js'
 import sync from './lib/calendar-sync.js'
+import theme from './lib/theme.js'
 
 // Übersicht runs commands with the *widgets root* as cwd, so find our bin/ folder
 // by the script's own name. That works whatever the widget folder or symlink is called.
@@ -9,6 +10,33 @@ const LOCATE =
   'shopt -s nullglob; set -- ./*/bin/dailies-read.sh ./*/*/bin/dailies-read.sh; ' +
   '[ -n "$1" ] || { echo "dailies: bin/dailies-read.sh not found under the widgets folder" >&2; exit 1; }; ' +
   's=$(dirname "$1")'
+
+// Colors follow the global theme index (~/.config/themes) when there is one: 'system' uses
+// the theme apps set to "System" show for the current macOS appearance; a theme id pins
+// one. Without an index the card keeps its built-in colors, which follow the appearance.
+// The theme is read when the widget starts. To follow a theme switch, reload the widget
+// (`reload widget id "dailies-widget-index-jsx"`, e.g. from a theme switcher's hook); the
+// last theme survives the reload, so the card fades into the new one.
+const THEME_CHOICE = 'system'
+const THEME_COMMAND = `${LOCATE}; bash "$s/dailies-theme.sh" ${THEME_CHOICE}`
+const WALL_COMMAND = `${LOCATE}; bash "$s/dailies-wall.sh"`
+const WALL_MARKER = '--dailies:wall--'
+const WALL_TTL = 60_000
+
+const refreshWallpaper = (dispatch) => {
+  const now = Date.now()
+  if (now - (window.__dailiesWallAt || 0) < WALL_TTL) return
+  window.__dailiesWallAt = now
+  run(WALL_COMMAND)
+    .then((output) => {
+      const text = String(output || '').trim()
+      const jpeg = text.startsWith(WALL_MARKER) ? text.slice(WALL_MARKER.length).replace(/\s+/g, '') : ''
+      const wall = /^[A-Za-z0-9+/]+={0,2}$/.test(jpeg) ? `url("data:image/jpeg;base64,${jpeg}")` : null
+      window.__dailiesWall = wall
+      dispatch({ type: 'DAILIES/WALL', wall })
+    })
+    .catch(() => {})
+}
 
 export const command = `${LOCATE}; bash "$s/dailies-read.sh"`
 export const refreshFrequency = 5000 // re-reads the log, so other screens/machines show up
@@ -23,20 +51,43 @@ export const className = `
 `
 
 // Calendar feeds are downloaded and cached outside the 5s poll (see lib/calendar-sync.js).
-// The config is read once here; editing it reloads the widget, which runs init again.
+// The sync restarts whenever the calendar settings change: a config outside the widget
+// folder (~/.config/dailies) doesn't make Übersicht reload the widget when it is edited.
+const calendarKey = (config) => JSON.stringify([config.calendars, config.calendar_refresh_minutes])
+const syncCalendars = (config) => {
+  const current = window.__dailiesSync
+  const key = calendarKey(config)
+  if (current && current.key === key) return
+  if (current) current.stop()
+  window.__dailiesSync = null
+  if (!config.calendars.length || !window.__dailiesDispatch) return
+  const started = sync.startCalendarSync({
+    run,
+    dispatch: window.__dailiesDispatch,
+    locate: LOCATE,
+    calendars: config.calendars,
+    refreshMinutes: config.calendar_refresh_minutes,
+  })
+  window.__dailiesSync = { ...started, key }
+}
+
+let hoverTimer
+
 export const init = (dispatch) => {
+  clearTimeout(hoverTimer)
   if (window.__dailiesSync) window.__dailiesSync.stop()
+  window.__dailiesSync = null
+  window.__dailiesDispatch = dispatch
+  refreshWallpaper(dispatch)
   run(command)
+    .then((output) => syncCalendars(core.parseReadOutput(output).config))
+    .catch(() => {})
+  run(THEME_COMMAND)
     .then((output) => {
-      const { config } = core.parseReadOutput(output)
-      if (!config.calendars.length) return
-      window.__dailiesSync = sync.startCalendarSync({
-        run,
-        dispatch,
-        locate: LOCATE,
-        calendars: config.calendars,
-        refreshMinutes: config.calendar_refresh_minutes,
-      })
+      const t = theme.splitOutput(output).theme
+      if (!t) return // no index, or a half-written scheme: keep the colors on screen
+      window.__dailiesTheme = t
+      dispatch({ type: 'DAILIES/THEME', theme: t })
     })
     .catch(() => {})
 }
@@ -53,6 +104,10 @@ export const initialState = {
   fetchError: null,
   calendarData: {},
   calendarVersion: 0,
+  theme: (typeof window !== 'undefined' && window.__dailiesTheme) || null, // kept across reloads
+  wall: (typeof window !== 'undefined' && window.__dailiesWall) || null,
+  showHistory: false,
+  preview: false,
   refreshing: false,
   completions: {},
   pendingDone: {},
@@ -63,11 +118,22 @@ export const updateState = (event, prev) => {
     case 'UB/COMMAND_RAN': {
       if (event.error) return { ...prev, fetchError: String(event.error) }
       const { config, errors, values, completions } = core.parseReadOutput(event.output)
+      setTimeout(() => syncCalendars(config), 0) // a no-op unless the calendar settings changed
       const now = Date.now()
       const pending = core.prunePending(prev.pending, values, now)
       const pendingDone = core.prunePendingDone(prev.pendingDone, completions, now)
-      return { ...prev, config, errors, values, pending, completions, pendingDone, loaded: true, fetchError: null }
+      return {
+        ...prev, config, errors, values, pending, completions, pendingDone, loaded: true, fetchError: null,
+      }
     }
+    case 'DAILIES/THEME':
+      return { ...prev, theme: event.theme }
+    case 'DAILIES/WALL':
+      return { ...prev, wall: event.wall }
+    case 'DAILIES/HISTORY':
+      return { ...prev, showHistory: !prev.showHistory, preview: false }
+    case 'DAILIES/PREVIEW':
+      return { ...prev, preview: event.open && !prev.showHistory }
     case 'DAILIES/TAP': {
       const key = core.cellKey(event.habit, event.date)
       return {
@@ -113,12 +179,16 @@ const WEEK_GAP = 8
 const CELL = 26
 const BUBBLE_MAX_LINES = 6
 
-const anchor = ({ location, margin }) => {
-  const [v, h] = location.split('_')
-  return { position: 'absolute', [v]: margin, [h]: margin }
-}
+// The layer is the whole screen, so its size gives the aspect ratio for the side margin.
+const anchor = ({ location, margin }) => ({
+  position: 'absolute',
+  ...core.cornerOffsets(location, margin, window.innerWidth, window.innerHeight),
+})
 
+// Static rules. A theme only sets variables, in its own <style> (theme.themeCss), so these
+// transitions stay put and a new theme fades in instead of jumping.
 const css = `
+.dailies-card, .dailies-card * { transition: background-color .35s ease, color .35s ease, border-color .35s ease; }
 .dailies-card {
   --fg: rgba(255,255,255,.88);
   --muted: rgba(255,255,255,.45);
@@ -133,18 +203,50 @@ const css = `
   --chroma: .13;
   font: 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
   color: var(--fg);
-  background: var(--bg);
-  border: 1px solid var(--edge);
-  margin-bottom: 15px;
+  border: 1px solid transparent;
+  isolation: isolate;
   border-radius: 18px;
   padding: 14px 16px;
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
-  box-shadow: 0 8px 30px rgba(0,0,0,.25);
   pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
 }
+/* Clip the wallpaper copy independently so calendar popovers can extend beyond the card. */
+.dailies-glass {
+  position: absolute; inset: 0; z-index: -2; overflow: hidden;
+  border-radius: inherit; pointer-events: none;
+}
+.dailies-card > .dailies-glass {
+  inset: -1px; border: 1px solid var(--edge); box-sizing: border-box;
+  box-shadow: 0 8px 30px rgba(0,0,0,.25);
+}
+.dailies-glass::before, .dailies-glass::after { content: ''; position: absolute; }
+.dailies-glass::before {
+  left: calc(-48px - var(--glass-x, 0px)); top: calc(-48px - var(--glass-y, 0px));
+  width: calc(100vw + 96px); height: calc(100vh + 96px);
+  background: var(--wall, none) center / cover no-repeat;
+  filter: blur(var(--glass-blur, 28px)) saturate(160%);
+}
+.dailies-glass::after {
+  inset: 0; background: var(--glass-tint, var(--bg));
+  box-shadow: inset 0 1px color-mix(in srgb, var(--fg) 16%, transparent);
+  transition: background-color .35s ease;
+}
+.dailies-card.pill { padding: 0; border-radius: 18px; }
+.dailies-history {
+  display: flex; align-items: center; gap: 8px; padding: 3px 6px;
+  background: transparent; color: var(--fg); font: inherit; cursor: pointer;
+  border: none; border-radius: inherit; font-variant-numeric: tabular-nums;
+}
+.dailies-history:hover { background: var(--today-bg); }
+.pill .dailies-history { height: 34px; padding: 0 13px; font-weight: 500; }
+.dailies-beads { display: flex; gap: 5px; align-items: center; }
+.dailies-beads i { width: 9px; height: 9px; border-radius: 50%; background: var(--empty); }
+.dailies-beads .s1 { background: var(--c, oklch(var(--l) var(--chroma) var(--h))); }
+.dailies-beads .s2 { background: var(--skip); transform: scale(.55); }
+.dailies-total { color: color-mix(in srgb, var(--fg) 75%, transparent); }
+.dailies-grid .dailies-history { justify-self: end; color: var(--muted); font-size: 11px; }
+.dailies-grid .dailies-history:hover { color: var(--fg); }
 @media (prefers-color-scheme: light) {
   .dailies-card {
     --fg: rgba(0,0,0,.82);
@@ -242,8 +344,9 @@ const css = `
 .dailies-tip, .dailies-bubble {
   position: absolute; width: max-content; max-width: 240px; box-sizing: border-box;
   padding: 6px 9px; border-radius: 10px; font-size: 11px; line-height: 1.3;
-  background: var(--tip-bg); border: 1px solid var(--edge);
-  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  --glass-tint: var(--tip-bg); --glass-blur: 20px;
+  border: 1px solid var(--edge);
+  isolation: isolate;
   box-shadow: 0 6px 20px rgba(0,0,0,.28);
   text-align: left;
 }
@@ -275,7 +378,7 @@ const css = `
 .dailies-line span { overflow-wrap: anywhere; }
 
 /* speech bubble for today's events, outside the card, with a tail pointing at today's column */
-.dailies-bubble { z-index: 5; animation: dailies-fade .3s ease backwards; }
+.dailies-bubble { z-index: 5; }
 .dailies-bubble.up { bottom: calc(100% + 24px); }
 .dailies-bubble.down { top: calc(100% + 24px); }
 .dailies-bubble::after {
@@ -294,13 +397,13 @@ const css = `
 @keyframes dailies-spin { to { transform: rotate(360deg); } }
 @keyframes dailies-fade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .dailies-dot, .dailies-tip { transition: none; }
+  .dailies-card, .dailies-card *, .dailies-dot, .dailies-tip { transition: none; }
   .dailies-cell.s1.pop .dailies-dot, .dailies-cell.s1.pop::after, .dailies-bubble { animation: none; }
   .dailies-refresh.busy svg { animation: none; }
   .dailies-today { animation: none; }
   .dailies-refresh.busy { color: var(--fg); }
 }
-.dailies-errors { color: #ff8a80; font-size: 11px; max-width: 320px; margin-bottom: 8px; }
+.dailies-errors { color: var(--error, #ff8a80); font-size: 11px; max-width: 320px; margin-bottom: 8px; }
 .dailies-errors div + div { margin-top: 3px; }
 .dailies-errors.beside-refresh { padding-left: 14px; }
 `
@@ -313,16 +416,70 @@ const Check = ({ size, width }) => (
 
 const colorStyle = (item) => (item.color ? { '--c': item.color } : { '--h': item.hue })
 
+// Align each copy to the viewport, regardless of the configured corner or popover size.
+const Glass = () => (
+  <span className="dailies-glass" aria-hidden="true" ref={(node) => {
+    if (!node) return
+    const { left, top } = node.getBoundingClientRect()
+    node.style.setProperty('--glass-x', `${left}px`)
+    node.style.setProperty('--glass-y', `${top}px`)
+  }} />
+)
+
+// Animate from the previous footprint, keeping the configured screen corner stationary.
+const animateCard = (node, collapsed, location) => {
+  if (!node) return
+  const previous = node.dailiesSize
+  const width = node.offsetWidth
+  const height = node.offsetHeight
+  node.dailiesSize = { width, height, collapsed }
+  if (!previous || previous.collapsed === collapsed || !width || !height) return
+  if (!node.animate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const glass = node.querySelector(':scope > .dailies-glass')
+  const [vertical, horizontal] = location.split('_')
+  const frame = (size) => ({
+    top: 'auto', bottom: 'auto', left: 'auto', right: 'auto',
+    [vertical]: '-1px', [horizontal]: '-1px',
+    width: size.width + 'px', height: size.height + 'px',
+  })
+  const duration = collapsed ? 180 : 240
+  const start = node.dailiesMotion && node.dailiesMotion.playState === 'running'
+    ? glass.getBoundingClientRect() : previous
+  if (node.dailiesMotion) node.dailiesMotion.cancel()
+  node.dailiesMotion = glass.animate([frame(start), frame(node.dailiesSize)], {
+    duration, easing: 'cubic-bezier(.22,.8,.25,1)',
+  })
+  for (const child of node.children) {
+    if (child === glass || child.tagName === 'STYLE') continue
+    child.animate([{ opacity: 0 }, { opacity: 1 }], {
+      delay: duration * 0.45, duration: duration * 0.55, fill: 'backwards',
+    })
+  }
+}
+
 export const render = (state, dispatch) => {
   const { config, errors, values, pending, pop, loaded, fetchError, calendarData, refreshing, completions, pendingDone } = state
+  const themeStyle = theme.themeCss(state.theme)
   const now = new Date()
   const today = core.dayKey(now, config.day_starts_at)
-  const days = core.dayRange(today, config.n_col, config.n_future)
-  const todayIdx = config.n_col - 1
   const up = config.location.startsWith('bottom') // tooltips open away from the screen edge
   const vertical = up ? 'up' : 'down'
 
-  const calEvents = config.calendars.length ? eventsByCalendar(state, days[0], days[days.length - 1]) : {}
+  const fullDays = core.dayRange(today, config.n_col, config.n_future)
+  const calEvents = config.calendars.length ? eventsByCalendar(state, fullDays[0], fullDays[fullDays.length - 1]) : {}
+  const isDone = (c, e) => core.effectiveDone(completions, pendingDone, c.id, e.id) === 1
+  // Today's bubble only lists what is still open, so completing the last event closes it.
+  const bubbleLines = config.calendars.flatMap((c) =>
+    ((calEvents[c.id] && calEvents[c.id][today]) || []).filter((e) => !isDone(c, e)).map((e) => ({ c, e })),
+  )
+  const hasRows = config.habits.length > 0 || config.calendars.length > 0
+  const usePill = config.quiet_days === 'pill'
+  const canShowHistory = hasRows && bubbleLines.length === 0 && (usePill || (config.quiet_days > 0 &&
+    (config.quiet_days < config.n_col || config.n_future > 0)))
+  const quiet = canShowHistory && !state.showHistory && !(usePill && state.preview)
+  const pastDays = quiet && !usePill ? Math.min(config.n_col, config.quiet_days) : config.n_col
+  const days = quiet ? fullDays.slice(config.n_col - pastDays, config.n_col) : fullDays
+  const todayIdx = pastDays - 1
   const calErrors = config.calendars
     .filter((c) => calendarData[c.id] && calendarData[c.id].error)
     .map((c) => `calendar "${c.name || calendarData[c.id].name || c.id}": ${calendarData[c.id].error}`)
@@ -346,8 +503,6 @@ export const render = (state, dispatch) => {
   const calLabel = (c) => c.name || (calendarData[c.id] && calendarData[c.id].name) || ''
   const rowCount = 1 + config.calendars.length + (config.calendars.length ? 1 : 0) + config.habits.length
 
-  const isDone = (c, e) => core.effectiveDone(completions, pendingDone, c.id, e.id) === 1
-
   // Mark events completed (or open again). Same optimistic-then-log flow as habit taps.
   const setDone = (c, changes) => {
     if (!changes.length) return
@@ -361,11 +516,6 @@ export const render = (state, dispatch) => {
     const open = events.filter((e) => !isDone(c, e))
     setDone(c, open.length ? open.map((e) => ({ e, value: 1 })) : events.map((e) => ({ e, value: 0 })))
   }
-
-  // Today's bubble only lists what is still open, so completing the last event closes it.
-  const bubbleLines = config.calendars.flatMap((c) =>
-    ((calEvents[c.id] && calEvents[c.id][today]) || []).filter((e) => !isDone(c, e)).map((e) => ({ c, e })),
-  )
 
   const eventLine = (c, e, key) => {
     const done = isDone(c, e)
@@ -390,10 +540,50 @@ export const render = (state, dispatch) => {
     )
   }
 
+  const collapsed = quiet && usePill && messages.length === 0
+  const preview = (open) => {
+    clearTimeout(hoverTimer)
+    if (open && !collapsed) return
+    if (!open && !state.preview) return
+    hoverTimer = setTimeout(() => dispatch({ type: 'DAILIES/PREVIEW', open }), open ? 250 : 350)
+  }
+  const toggleHistory = () => {
+    clearTimeout(hoverTimer)
+    refreshWallpaper(dispatch)
+    dispatch({ type: 'DAILIES/HISTORY' })
+  }
+  const progress = config.habits.map((habit) => ({
+    habit, value: core.effectiveValue(values, pending, habit.id, today),
+  }))
+  const completed = progress.filter(({ value }) => value === core.DONE).length
+
   return (
-    <div className="dailies-card" style={anchor(config)}>
+    <div className={collapsed ? 'dailies-card pill' : 'dailies-card'}
+      style={{ ...anchor(config), '--wall': state.wall || undefined }}
+      ref={(node) => animateCard(node, collapsed, config.location)}
+      onMouseEnter={() => {
+        refreshWallpaper(dispatch)
+        preview(true)
+      }}
+      onMouseLeave={() => preview(false)}>
       <style>{css}</style>
-      {config.calendars.length > 0 && (
+      {themeStyle && <style>{themeStyle}</style>}
+      <Glass />
+      {collapsed && (
+        <button type="button" className="dailies-history" aria-expanded={false}
+          aria-label={`Show history. ${completed} of ${progress.length} habits completed today`}
+          onMouseDown={() => clearTimeout(hoverTimer)} onClick={toggleHistory}>
+          {progress.length > 0 && (
+            <span className="dailies-beads">
+              {progress.map(({ habit, value }) => (
+                <i key={habit.id} title={habit.name} className={'s' + value} style={colorStyle(habit)} />
+              ))}
+            </span>
+          )}
+          <span className="dailies-total">{completed}/{progress.length}</span>
+        </button>
+      )}
+      {!collapsed && config.calendars.length > 0 && (
         <button
           className={'dailies-refresh' + (refreshing ? ' busy' : '')}
           title="Refresh calendars"
@@ -412,7 +602,7 @@ export const render = (state, dispatch) => {
         </div>
       )}
       {!loaded && messages.length === 0 && <div className="dailies-streak">loading…</div>}
-      {config.habits.length > 0 && (
+      {hasRows && !collapsed && (
         <div className="dailies-grid" style={grid}>
           {config.highlight_today && (
             // first in the grid and behind the content (z-index -1); an explicit end line makes it exactly today's column
@@ -421,7 +611,11 @@ export const render = (state, dispatch) => {
               style={{ gridColumn: `${todayIdx + 2} / span 1`, gridRow: `1 / span ${rowCount}` }}
             />
           )}
-          <div />
+          {canShowHistory && !messages.length ? (
+            <button type="button" className="dailies-history" aria-expanded={!quiet} onClick={toggleHistory}>
+              {quiet ? 'History' : state.preview ? 'Pin open' : 'Collapse'}
+            </button>
+          ) : <div />}
           {days.map((d, i) => {
             const dt = new Date(d + 'T12:00:00')
             return (
@@ -451,6 +645,7 @@ export const render = (state, dispatch) => {
                       <span key="count" className="dailies-count">{open.length}</span>
                     ),
                     <div key="tip" className={`dailies-tip ${vertical} ${side(i)}`}>
+                      <Glass />
                       {events.map((e, k) => eventLine(c, e, k))}
                     </div>,
                   ]}
@@ -501,6 +696,7 @@ export const render = (state, dispatch) => {
               // an explicit end line makes the column itself the containing block ("auto" would mean the whole grid)
               style={{ gridColumn: `${todayIdx + 2} / span 1`, gridRow: `1 / span ${rowCount}` }}
             >
+              <Glass />
               {bubbleLines.slice(0, BUBBLE_MAX_LINES).map(({ c, e }, k) => eventLine(c, e, k))}
               {bubbleLines.length > BUBBLE_MAX_LINES && (
                 <div className="dailies-more">+{bubbleLines.length - BUBBLE_MAX_LINES} more</div>

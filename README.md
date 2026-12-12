@@ -38,6 +38,18 @@ Then refresh the widgets from the Übersicht menu bar icon. Edit your habits in 
 
 Today is the rightmost column, unless you set `n_future` to also show upcoming days (see Calendars). A number at the end of a row shows your current streak of consecutive done days once it reaches 2. You can fill in or fix any day that is visible, so a missed tap is easy to correct.
 
+## Compact mode
+
+**Quiet when you want it to be, with the full grid on event days.**
+
+![Dailies showing two of three habits complete in the compact pill and the full grid with a design review due today](docs/compact-mode.png)
+
+Dailies shows the full grid by default. Set `"quiet_days": "pill"` in `config.json` to see just your habit dots and today’s progress. Hover to peek at the grid, then move away to close it. Click the pill or **Pin open** to keep the grid visible until you choose **Collapse**.
+
+An unfinished calendar event today opens the grid automatically. Check off the last event and Dailies returns to the pill unless you pinned the grid open.
+
+Prefer a little history? Set `"quiet_days": 4` to keep today and the previous three days visible. Set it to `0` or remove the setting to turn compact mode off.
+
 ## Config
 
 `dailies.widget/config.json`:
@@ -48,6 +60,7 @@ Today is the rightmost column, unless you set `n_future` to also show upcoming d
     "n_future": 7,
     "show_success_animation": true,
     "highlight_today": true,
+    "quiet_days": 0,
     "location": "bottom_left",
     "margin": 20,
     "day_starts_at": "00:00",
@@ -67,9 +80,10 @@ Today is the rightmost column, unless you set `n_future` to also show upcoming d
 | `n_col` | `14` | Days shown up to and including today, 1–60. Older data is kept, just not displayed. |
 | `n_future` | `0` | Extra days shown after today, 0–30. They show calendar events; habit dots there are greyed out and can't be tapped. |
 | `highlight_today` | `true` | A soft pill behind today's column, from the date down to your last habit, so you can find today at a glance. It follows light and dark mode. Set `false` for a plain grid. |
+| `quiet_days` | `0` | Show the full grid (`0`), a progress pill (`"pill"`), or 1–60 recent days up to your configured history length. [Compact mode](#compact-mode) opens the full grid for unfinished events today. |
 | `show_success_animation` | `true` | Pop and ring when a dot becomes done. Also turned off by the system "reduce motion" setting. |
 | `location` | `"bottom_left"` | `top_left`, `top_right`, `bottom_left` or `bottom_right`. |
-| `margin` | `20` | Distance from the screen edge, in px. |
+| `margin` | `20` | Distance from the top or bottom screen edge, in px. The distance from the side scales with the screen's aspect ratio, so both are the same share of the screen (on a 16:10 screen, `20` puts the card 32 px from the side). |
 | `day_starts_at` | `"00:00"` | When a new day begins. `"04:00"` makes 02:30 still count as the previous day. |
 | `week_starts` | `"monday"` | `monday` or `sunday`. Sets the header letters and where the small gap between weeks goes. |
 | `habits` | required | A list of strings, or objects with `name` plus optional `id` and `color`. |
@@ -78,6 +92,15 @@ Today is the rightmost column, unless you set `n_future` to also show upcoming d
 | `calendar_refresh_minutes` | `30` | How often feeds are downloaded again, 5–1440. |
 
 Everything except `habits` is optional. Mistakes (a bad value, a duplicate habit, invalid JSON) are shown on the card itself rather than as a blank widget. Until `config.json` exists, the widget uses `config.example.json`. Your `config.json` is gitignored, so pulling updates never overwrites it.
+
+**Keeping the config elsewhere,** for example in a dotfiles repo: the widget reads the first of these that exists, so a symlink there works too:
+
+1. the file named by `$DAILIES_CONFIG` (only for the shell Übersicht runs, so mostly for testing)
+2. `~/.config/dailies/config.json` (or `$XDG_CONFIG_HOME/dailies/config.json`)
+3. `dailies.widget/config.json`
+4. `dailies.widget/config.example.json`
+
+Changes there show up within 5 seconds; the widget restarts its calendar downloads when the calendar settings change. If you keep calendar links in a repo, mind that they are secret (see below).
 
 ### Habit ids and renaming
 
@@ -92,6 +115,19 @@ A habit's history is stored under its `id`. By default that is the name, lowerca
 Leave `color` out and each habit gets its own color automatically. The hue comes from the habit's `id`, so it never changes between reloads. Lightness and chroma are shared by all habits (in OKLCH), which is why any set of habits looks like one palette. Hues that land too close together are nudged apart, up to about eight habits clearly distinct.
 
 To override a single habit, give it any CSS color: `"color": "#7aa2f7"`.
+
+The card itself follows the macOS light/dark appearance. If you keep a global theme index in
+`~/.config/themes` (Base24 schemes with semantic roles, with `current.json` and
+`defaults.json` choosing one per appearance), the card takes its colors from the active
+theme instead. It reads the theme when the widget starts; to follow a switch, reload the
+widget, which fades the card into the new theme:
+
+```sh
+osascript -e 'tell application id "tracesOf.Uebersicht" to reload widget id "dailies-widget-index-jsx"'
+```
+
+A theme switcher can run this on every switch. Set `THEME_CHOICE` at the top of
+`index.jsx` to a theme id to pin one.
 
 ## Calendars
 
@@ -118,7 +154,7 @@ Add calendars as subscription links. Each one becomes a row between the dates an
 
 A calendar can also be just the link; its own title is then used as the row label. Each calendar has an `id` (by default taken from its `name`, or derived from the link when there is none); completion marks are stored under it, so set an explicit `"id"` if you expect to rename a calendar. `https://` links work as well, so Google, Fastmail and any other `.ics` feed are fine.
 
-> **Treat the link like a password.** Anyone who has an iCloud public-calendar link can read that calendar. Keep it in `config.json` (which git ignores), and untick *Public Calendar* in Apple Calendar to revoke it. The widget only ever contacts that one address, and error messages never print it.
+> **Treat the link like a password.** Anyone who has an iCloud public-calendar link can read that calendar. Keep it in `config.json` (which git ignores; or a private dotfiles repo), and untick *Public Calendar* in Apple Calendar to revoke it. The widget only ever contacts that one address, and error messages never print it.
 
 **Reading the grid**
 

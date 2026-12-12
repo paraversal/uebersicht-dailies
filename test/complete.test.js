@@ -13,7 +13,7 @@ const EVENT = '00aabbccddeeff'
 
 test('dailies-complete.sh appends valid marks, rejects bad input, and shares the habit log', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dailies-complete-'))
-  const env = { ...process.env, DAILIES_DATA_DIR: dir }
+  const env = { ...process.env, DAILIES_DATA_DIR: dir, XDG_CONFIG_HOME: dir, DAILIES_CONFIG: '' }
   const complete = (...args) => execFileSync('bash', [path.join(bin, 'dailies-complete.sh'), ...args], { env, stdio: 'pipe' })
 
   complete('work', EVENT, '1', '1000')
